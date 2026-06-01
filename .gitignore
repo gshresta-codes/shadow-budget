@@ -1,0 +1,10 @@
+.env
+venv/
+__pycache__/
+*.pyc
+.dbt/
+data/
+logs/
+dbt_project/logs/
+*.csv
+*.xlsx
