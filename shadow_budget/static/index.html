@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shadow Budget · procurement agent</title>
+<style>
+  :root { --ink:#1d2433; --muted:#5b6475; --line:#e3e6ec; --bg:#f7f8fa; --accent:#1f5eff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 80px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  form { display:flex; gap:8px; }
+  input { flex:1; padding:12px 14px; border:1px solid var(--line); border-radius:8px; font:inherit; background:#fff; }
+  button { padding:12px 18px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0 24px; }
+  .chip { background:#fff; border:1px solid var(--line); color:var(--ink); padding:6px 10px; font-size:14px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-bottom:16px; }
+  .q { font-weight:600; margin-bottom:8px; }
+  .a { white-space:pre-wrap; }
+  details { margin-top:12px; color:var(--muted); font-size:14px; }
+  pre { overflow:auto; background:var(--bg); padding:8px; border-radius:6px; font-size:12px; max-height:240px; }
+  .meta { color:var(--muted); font-size:13px; margin-top:8px; }
+  .err { color:#b42318; }
+  footer { color:var(--muted); font-size:13px; margin-top:32px; }
+  code { background:#eef0f4; padding:1px 4px; border-radius:4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Shadow Budget</h1>
+  <p class="sub">Ask about Canadian federal contracts. A Claude agent answers using tools over the
+    procurement data and anomaly flags, and shows every tool call it made.</p>
+  <form id="f">
+    <input id="q" placeholder="e.g. Which single-bid contracts over $1M did Transport Canada award?" maxlength="500" autocomplete="off">
+    <button id="b">Ask</button>
+  </form>
+  <div class="chips" id="chips"></div>
+  <div id="out"></div>
+  <footer>
+    Flags are statistical signals, not findings of wrongdoing. Data: open.canada.ca proactive disclosure.
+    <span id="src"></span><br>
+    MCP endpoint: <code id="mcp"></code> · <a href="/docs">API docs</a>
+  </footer>
+</main>
+<script>
+const examples = [
+  "Give me an overview of the dataset",
+  "Who are the top vendors for Health Canada?",
+  "Find contracts about cloud hosting since 2022",
+  "Why was the largest single-bid contract flagged?",
+];
+const chips = document.getElementById("chips");
+for (const e of examples) {
+  const c = document.createElement("button"); c.className = "chip"; c.type = "button"; c.textContent = e;
+  c.onclick = () => { document.getElementById("q").value = e; ask(e); };
+  chips.appendChild(c);
+}
+document.getElementById("mcp").textContent = location.origin + "/mcp/";
+fetch("/healthz").then(r => r.json()).then(h => {
+  document.getElementById("src").textContent = `Loaded: ${h.contracts.toLocaleString()} contracts from ${h.source_file}.`;
+});
+document.getElementById("f").onsubmit = (ev) => { ev.preventDefault(); const q = document.getElementById("q").value.trim(); if (q) ask(q); };
+
+async function ask(q) {
+  const b = document.getElementById("b"); b.disabled = true;
+  const card = document.createElement("div"); card.className = "card";
+  card.innerHTML = `<div class="q"></div><div class="a">Thinking…</div>`;
+  card.querySelector(".q").textContent = q;
+  document.getElementById("out").prepend(card);
+  try {
+    const r = await fetch("/api/ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: q }) });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || r.statusText);
+    card.querySelector(".a").textContent = data.answer;
+    const d = document.createElement("details");
+    d.innerHTML = `<summary>${data.tool_calls.length} tool call(s)</summary>`;
+    for (const t of data.tool_calls) {
+      const p = document.createElement("pre");
+      p.textContent = `${t.name}(${JSON.stringify(t.input)})\n→ ${JSON.stringify(t.output, null, 1).slice(0, 3000)}`;
+      d.appendChild(p);
+    }
+    card.appendChild(d);
+    const m = document.createElement("div"); m.className = "meta";
+    m.textContent = `${data.model} · ${data.seconds}s · ${data.input_tokens + data.output_tokens} tokens`;
+    card.appendChild(m);
+  } catch (e) {
+    const a = card.querySelector(".a"); a.className = "a err"; a.textContent = e.message;
+  } finally { b.disabled = false; }
+}
+</script>
+</body>
+</html>

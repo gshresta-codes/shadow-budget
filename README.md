@@ -4,6 +4,19 @@ An end-to-end data engineering and machine learning project that ingests, transf
 and analyzes 1.27 million rows of open procurement data to surface anomalous spending 
 patterns through automated detection and an interactive dashboard.
 
+## Ask it questions (agent + MCP server)
+Shadow Budget now has a Claude agent and a public MCP server on top of the pipeline:
+six read-only tools (search, contract lookup, vendor and department profiles,
+anomalies), a 200-case retrieval and faithfulness eval, Docker and CI.
+See [docs/AGENT.md](docs/AGENT.md).
+
+```bash
+pip install -r requirements-dev.txt
+python -m shadow_budget.build_db            # synthetic sample, or --csv data/contracts.csv
+uvicorn shadow_budget.api:app               # http://localhost:8000
+python evals/run_eval.py tools              # 200 cases, no API key needed
+```
+
 ## The Problem
 Large-scale procurement datasets are publicly available but nearly impossible to interpret 
 at scale. Manual analysis of millions of contracts is slow, inconsistent, and misses 
@@ -73,7 +86,7 @@ shadow-budget/
 ### Setup
 ```bash
 # Clone the repo
-git clone https://github.com/YOUR_USERNAME/shadow-budget.git
+git clone https://github.com/gshresta-codes/shadow-budget.git
 cd shadow-budget
 
 # Create virtual environment

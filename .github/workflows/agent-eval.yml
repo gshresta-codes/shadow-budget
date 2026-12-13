@@ -1,0 +1,38 @@
+# Agent-level eval: calls Claude, so it costs money. Runs only when started by
+# hand from the Actions tab. Needs the ANTHROPIC_API_KEY repository secret.
+name: Agent eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Number of cases (blank = all 200)"
+        required: false
+      judge:
+        description: "Add the LLM faithfulness judge"
+        type: boolean
+        default: false
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-agent.txt
+      - run: python -m shadow_budget.build_db --db /tmp/sb.duckdb
+      - name: Run agent eval
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SB_DB_PATH: /tmp/sb.duckdb
+        run: |
+          ARGS=""
+          [ -n "${{ inputs.limit }}" ] && ARGS="$ARGS --limit ${{ inputs.limit }}"
+          [ "${{ inputs.judge }}" = "true" ] && ARGS="$ARGS --judge"
+          python evals/run_eval.py agent $ARGS | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-eval-results
+          path: evals/results/

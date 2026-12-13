@@ -8,3 +8,10 @@ logs/
 dbt_project/logs/
 *.csv
 *.xlsx
+# agent upgrade
+*.duckdb
+*.building
+*.index.joblib
+evals/results/
+.pytest_cache/
+.ruff_cache/

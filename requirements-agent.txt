@@ -1,0 +1,12 @@
+# Runtime for the agent, MCP server and web app (what the Docker image installs).
+# The original MySQL / dbt / Streamlit pipeline keeps using requirements.txt.
+anthropic>=2.20,<3
+mcp>=2.3,<3
+duckdb>=2.0,<3
+fastapi>=0.168
+uvicorn[standard]>=0.56
+pandas>=3.0
+numpy>=2.0
+scipy>=1.14
+scikit-learn>=1.6
+pyarrow>=18
