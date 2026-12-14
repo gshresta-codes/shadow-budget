@@ -6,6 +6,8 @@ import pytest
 # Build the test database from the committed synthetic sample once per session,
 # before any shadow_budget module reads SB_DB_PATH.
 _DB = Path(os.environ.setdefault("SB_DB_PATH", "/tmp/shadow_budget_test.duckdb"))
+# Pin the provider so a developer's shell env cannot change the default-path tests.
+os.environ["SB_PROVIDER"] = "anthropic"
 
 
 @pytest.fixture(scope="session", autouse=True)

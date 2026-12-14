@@ -28,3 +28,20 @@ def test_rate_limit(monkeypatch):
         raise AssertionError("expected 429")
     except api.HTTPException as e:
         assert e.status_code == 429
+
+
+def test_web_app_is_anthropic_only(monkeypatch):
+    from shadow_budget import agent, api
+
+    seen = {}
+
+    def fake_ask(question, **kw):
+        seen.update(kw, question=question)
+        return agent.AgentResult(question=question, answer="ok")
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-not-used")
+    monkeypatch.setattr(api.agent, "ask", fake_ask)
+    c = TestClient(app)  # no `with`: the MCP lifespan can only run once per process
+    assert c.post("/api/ask", json={"question": "hello?"}).json()["answer"] == "ok"
+    assert seen["provider"] == "anthropic" and seen["model"] == api.WEB_MODEL
+    assert api.WEB_MODEL.startswith("claude-")

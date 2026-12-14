@@ -10,3 +10,4 @@ numpy>=2.0
 scipy>=1.14
 scikit-learn>=1.6
 pyarrow>=18
+httpx>=0.28,<1

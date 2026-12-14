@@ -25,10 +25,20 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from shadow_budget import agent, tools
-from shadow_budget.config import DAILY_QUESTION_CAP, RATE_LIMIT_PER_IP_PER_HOUR
+from shadow_budget.config import (
+    AGENT_MODEL,
+    AGENT_PROVIDER,
+    DAILY_QUESTION_CAP,
+    DEFAULT_MODELS,
+    RATE_LIMIT_PER_IP_PER_HOUR,
+)
 from shadow_budget.mcp_server import server as mcp_server
 
 STATIC = Path(__file__).parent / "static"
+
+# The web app always uses Claude. SB_MODEL applies only when SB_PROVIDER is anthropic;
+# otherwise it names a non-Claude model, so the default Claude model is used.
+WEB_MODEL = AGENT_MODEL if AGENT_PROVIDER == "anthropic" else DEFAULT_MODELS["anthropic"]
 
 mcp_app = mcp_server.streamable_http_app(
     streamable_http_path="/", stateless_http=True, json_response=True, host="0.0.0.0")
@@ -105,7 +115,8 @@ async def ask(body: AskIn, request: Request) -> dict:
         raise HTTPException(503, "This deploy has no ANTHROPIC_API_KEY set; the tool routes still work.")
     limiter.check(_client_ip(request))
     try:
-        result = await run_in_threadpool(agent.ask, body.question)
+        # The web app is Anthropic-only, whatever SB_PROVIDER says (it checks ANTHROPIC_API_KEY above).
+        result = await run_in_threadpool(agent.ask, body.question, model=WEB_MODEL, provider="anthropic")
     except anthropic.RateLimitError as e:
         raise HTTPException(429, "The model is busy. Try again in a minute.") from e
     except anthropic.APIStatusError as e:
