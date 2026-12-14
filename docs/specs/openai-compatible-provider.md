@@ -156,14 +156,22 @@ Eval
     cases already running finish or are dropped.
   - The results gathered so far are written and summarized. The script prints
     `Stopped early: daily rate limit after <n> of <m> cases` and exits 0 unless `--min-pass` fails.
-  - Any other exception in a case is recorded as a result row with `error: "<Type>: <msg>"`,
+  - A 401/403 from the agent or the judge (`OpenAICompatError` or Anthropic `APIStatusError`)
+    also stops the run cleanly and writes partial results. The script prints
+    `Stopped early: authentication failed after <n> of <m> cases` and exits non-zero.
+  - Any other exception from the agent is recorded as a result row with `error: "<Type>: <msg>"`,
     `answer_correct: False` and the other metrics `None`, and the run goes on.
+  - If the agent finished but the judge fails, the row keeps the answer, metrics and agent tokens
+    and sets `judge_faithful: None` and `judge_error`. If scoring fails, the row keeps the answer
+    and tokens, sets `scoring_error` and `answer_correct: False`, and the other metrics are `None`.
+    The header adds `Judge errors: N, scoring errors: M (answers kept)` when there are any.
   - Result rows stay in case-file order.
 - R20. `--per-category N` picks the first N cases of each category in file order. It is applied
   after `--category` and before `--limit`. Example: 5 per category gives 30 cases across all 6
   categories.
 - R21. If `--workers` is not given, the default is 4 for `anthropic` and 1 for `openai_compat`, to
   stay under the free-tier RPM and TPM limits.
+  The default is also 1 when only the judge is `openai_compat` (e.g. a Claude agent with a free judge).
 - R22. Tools mode is unchanged and still passes 200/200.
 
 Tests and docs
@@ -197,7 +205,7 @@ Per requirement:
 | R12 | `AgentResult(...).to_dict()` contains `provider`. The existing `test_api.py` passes. |
 | R14–R18 | Tests call a refactored `run_agent_cases(...)` with a monkeypatched `agent.ask` (no network). Rows contain `provider`, `model`, `input_tokens` and `output_tokens`. `summarize` with meta prints the header lines. `estimate_cost` returns the right totals: 1M in plus 1M out on `claude-haiku-5-5` is $0.60, on `claude-opus-5-5` is $24.00, and is $0 on `openai_compat`. The file name helper gives `agent-openai_compat-openai_gpt-oss-120b-<stamp>`. |
 | R15 | Tests run the openai_compat judge with FakeChat. Valid JSON is parsed. Invalid JSON gives `faithful=None`. |
-| R19 | A test case: a fake `ask` raises `DailyLimitError` on the 3rd of 5 cases, with workers set to 1. Two results come back and the stop reason is `daily_limit`. A fake that raises `ValueError` on one case produces an error row and the run continues. |
+| R19 | A test case: a fake `ask` raises `DailyLimitError` on the 3rd of 5 cases, with workers set to 1. Two results come back and the stop reason is `daily_limit`. A fake that raises `ValueError` on one case produces an error row and the run continues. A 401/403 from the agent or judge stops the run (`auth_failed`, non-zero exit, partial results written). A judge error keeps the answer and sets `judge_error`; a scoring error sets `scoring_error`. |
 | R20, R21 | Unit tests on the case-selection helper and the worker-default helper. |
 | R25 | `docs/AGENT.md` contains a "Free provider (Groq / Gemini)" section with the env vars and commands. It contains no results numbers. |
 
@@ -281,7 +289,7 @@ Acceptance:
 - `SB_PROVIDER=openai_compat python evals/run_eval.py agent --per-category 1` with no key fails
   quickly with the missing-key message. No results file is written and no traceback appears.
 
-### Slice 3: Documentation
+### Slice 3: Documentation ✅
 Files: `docs/AGENT.md`.
 Covers R25.
 
@@ -329,6 +337,7 @@ Acceptance:
 3. Should a run stopped by a daily limit exit non-zero? Default: exit 0 with a clear
    `Stopped early` line and a partial header, since partial runs are expected on free tiers.
    `--min-pass` still applies to the cases that ran.
+   (Authentication failures, by contrast, exit non-zero: see R19.)
 4. What should `SB_OPENAI_MAX_TOKENS` default to? Default: 4096, not Claude's 16000, because Groq
    counts requested tokens against the 8K TPM limit. Truncation shows up as `stop_reason=max_tokens`,
    so it is visible in results. Raise it if truncations appear.

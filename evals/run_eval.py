@@ -12,8 +12,8 @@
       python evals/run_eval.py agent --per-category 5       # stratified subset (30 cases)
     The provider comes from SB_PROVIDER (anthropic by default, or openai_compat for a
     hosted OpenAI-compatible API such as the Groq free tier), the judge's from
-    SB_JUDGE_PROVIDER. If a daily rate limit is hit, the run stops cleanly and writes
-    the partial results.
+    SB_JUDGE_PROVIDER. If a daily rate limit is hit or authentication fails, the run
+    stops cleanly and writes the partial results.
     Asks the agent each question and scores:
       retrieval_hit         gold refs / entities appear in some tool output
       answer_correct        gold numbers (1% tolerance) and entities appear in the answer,
@@ -227,23 +227,73 @@ def judge(client, model: str, question: str, outputs: list, answer: str, provide
     return _judge_anthropic(client, model, prompt)
 
 
+STOP_MESSAGES = {"daily_limit": "daily rate limit", "auth_failed": "authentication failed"}
+
+
+def stop_reason_for(exc: BaseException) -> str | None:
+    """'daily_limit' or 'auth_failed' when the error means no later case can succeed, else None."""
+    from shadow_budget.openai_compat import DailyLimitError, OpenAICompatError
+
+    if isinstance(exc, DailyLimitError):
+        return "daily_limit"
+    if isinstance(exc, OpenAICompatError) and exc.status in (401, 403):
+        return "auth_failed"
+    try:
+        import anthropic
+    except ImportError:  # pragma: no cover - anthropic is a runtime dependency
+        return None
+    if isinstance(exc, anthropic.APIStatusError) and exc.status_code in (401, 403):
+        return "auth_failed"
+    return None
+
+
 def run_agent_case(case: dict, client, judge_client=None, *, provider: str, model: str,
                    judge_provider: str | None = None, judge_model: str | None = None) -> dict:
-    """Ask the agent one case and score it. The judge runs when judge_client is given."""
+    """Ask the agent one case and score it. The judge runs when judge_client is given.
+
+    Agent failures propagate (the caller makes an error row or stops the run). Once the
+    agent has answered, a scoring or judge failure is recorded in the row
+    (`scoring_error` / `judge_error`) so the answer and its tokens are kept.
+    """
     from shadow_budget import agent
 
-    g = case["gold"]
     r = agent.ask(case["question"], client=client, model=model, provider=provider)
     outputs = [c.output for c in r.tool_calls]
-    blob = json.dumps(outputs, default=str)
-    ans = r.answer
     res = {"id": case["id"], "category": case["category"], "question": case["question"],
-           "answer": ans, "tools": [f"{c.name}({json.dumps(c.input)})" for c in r.tool_calls],
+           "answer": r.answer, "tools": [f"{c.name}({json.dumps(c.input)})" for c in r.tool_calls],
            "provider": r.provider, "model": r.model or model,
            "tokens": r.input_tokens + r.output_tokens,
            "input_tokens": r.input_tokens, "output_tokens": r.output_tokens, "seconds": r.seconds,
            "stop_reason": r.stop_reason}
+    try:
+        res.update(score_answer(case, outputs, r.answer))
+    except Exception as e:  # noqa: BLE001 - keep the paid answer even if scoring breaks
+        res.update({"answer_correct": False, "retrieval_hit": None, "citation_ok": None,
+                    "numeric_faithfulness": None, "scoring_error": f"{type(e).__name__}: {e}"})
 
+    if judge_client is not None:
+        res.update({"judge_model": judge_model, "judge_faithful": None, "unsupported_claims": [],
+                    "judge_input_tokens": 0, "judge_output_tokens": 0})
+        try:
+            j = judge(judge_client, judge_model, case["question"], outputs, r.answer,
+                      provider=judge_provider or "anthropic")
+        except Exception as e:
+            if stop_reason_for(e):
+                raise
+            res["judge_error"] = f"{type(e).__name__}: {e}"
+        else:
+            res["judge_faithful"] = j["faithful"]
+            res["unsupported_claims"] = j["unsupported_claims"]
+            res["judge_input_tokens"] = j.get("judge_input_tokens", 0)
+            res["judge_output_tokens"] = j.get("judge_output_tokens", 0)
+    return res
+
+
+def score_answer(case: dict, outputs: list, ans: str) -> dict:
+    """The deterministic metrics for one answer."""
+    g = case["gold"]
+    res: dict = {}
+    blob = json.dumps(outputs, default=str)
     if g["abstain"]:
         res["answer_correct"] = bool(ABSTAIN_PATTERNS.search(ans))
         res["retrieval_hit"] = None
@@ -266,19 +316,12 @@ def run_agent_case(case: dict, client, judge_client=None, *, provider: str, mode
     ans_nums = [n for n in numbers_in(ans) if abs(n) >= 100]  # ignore small counts/percentages
     res["numeric_faithfulness"] = (sum(any(close(n, t) for t in tool_nums) for n in ans_nums) / len(ans_nums)
                                    if ans_nums else 1.0)
-    if judge_client is not None:
-        j = judge(judge_client, judge_model, case["question"], outputs, ans, provider=judge_provider or "anthropic")
-        res["judge_model"] = judge_model
-        res["judge_faithful"] = j["faithful"]
-        res["unsupported_claims"] = j["unsupported_claims"]
-        res["judge_input_tokens"] = j.get("judge_input_tokens", 0)
-        res["judge_output_tokens"] = j.get("judge_output_tokens", 0)
     return res
 
 
 def error_row(case: dict, exc: Exception, *, provider: str, model: str, seconds: float = 0.0,
               judge_model: str | None = None) -> dict:
-    """A failed case: counted as not correct, every other metric unknown."""
+    """A case where the agent itself failed: counted as not correct, every other metric unknown."""
     row = {"id": case["id"], "category": case["category"], "question": case["question"],
            "answer": "", "tools": [], "provider": provider, "model": model,
            "tokens": 0, "input_tokens": 0, "output_tokens": 0, "seconds": round(seconds, 2),
@@ -295,13 +338,13 @@ def run_agent_cases(cases: list[dict], client, judge_client=None, *, provider: s
                     workers: int = 1) -> tuple[list[dict], str | None]:
     """Run every case; returns (rows in case-file order, stop reason or None).
 
-    A DailyLimitError from the agent or the judge sets a stop event: cases not yet
-    started are skipped, cases already running finish (or are dropped if they hit the
-    limit too). Any other exception becomes an error row and the run goes on.
+    A daily limit or an authentication failure (401/403) from the agent or the judge
+    sets a stop event: cases not yet started are skipped, cases already running finish
+    (or are dropped if they hit the same error). The stop reason is 'daily_limit' or
+    'auth_failed'. Any other agent exception becomes an error row and the run goes on.
     """
-    from shadow_budget.openai_compat import DailyLimitError
-
     stop = threading.Event()
+    stops: list[str] = []
     rows: list[dict | None] = [None] * len(cases)
 
     def run(i: int, case: dict) -> None:
@@ -311,16 +354,19 @@ def run_agent_cases(cases: list[dict], client, judge_client=None, *, provider: s
         try:
             rows[i] = run_agent_case(case, client, judge_client, provider=provider, model=model,
                                      judge_provider=judge_provider, judge_model=judge_model)
-        except DailyLimitError:
-            stop.set()
         except Exception as e:  # noqa: BLE001 - one failed case must not discard the run
+            reason = stop_reason_for(e)
+            if reason:
+                stops.append(reason)
+                stop.set()
+                return
             rows[i] = error_row(case, e, provider=provider, model=model, seconds=time.time() - t0,
                                 judge_model=judge_model if judge_client is not None else None)
 
     with ThreadPoolExecutor(max(1, workers)) as ex:
         for f in [ex.submit(run, i, c) for i, c in enumerate(cases)]:
             f.result()
-    return [r for r in rows if r is not None], ("daily_limit" if stop.is_set() else None)
+    return [r for r in rows if r is not None], (stops[0] if stops else None)
 
 
 # ---------------------------------------------------------------- selection, cost, naming
@@ -343,11 +389,12 @@ def select_cases(cases: list[dict], category: str | None = None, per_category: i
     return cases
 
 
-def default_workers(provider: str, workers: int | None = None) -> int:
-    """--workers if given, else 4 for anthropic and 1 for openai_compat (free-tier RPM/TPM limits)."""
+def default_workers(provider: str, workers: int | None = None, judge_provider: str | None = None) -> int:
+    """--workers if given, else 1 when the agent or the judge is openai_compat (free-tier RPM/TPM
+    limits) and 4 otherwise."""
     if workers is not None:
         return workers
-    return 1 if provider == "openai_compat" else 4
+    return 1 if "openai_compat" in (provider, judge_provider) else 4
 
 
 # USD per million tokens (input, output). openai_compat models are assumed to be on a free tier.
@@ -413,9 +460,14 @@ def summary_header(results: list[dict], meta: dict) -> list[str]:
     lines.append(f"Model: {model}")
     if judge_model:
         lines.append(f"Judge: {judge_provider} / {judge_model}")
-    stopped = " (stopped: daily rate limit)" if meta.get("stop_reason") == "daily_limit" else ""
+    reason = STOP_MESSAGES.get(meta.get("stop_reason") or "")
+    stopped = f" (stopped: {reason})" if reason else ""
     lines.append(f"Cases: {len(results)} of {meta.get('selected', len(results))} run{stopped}")
     lines.append(f"Errors: {sum(1 for r in results if r.get('error'))}")
+    judge_errors = sum(1 for r in results if r.get("judge_error"))
+    scoring_errors = sum(1 for r in results if r.get("scoring_error"))
+    if judge_errors or scoring_errors:
+        lines.append(f"Judge errors: {judge_errors}, scoring errors: {scoring_errors} (answers kept)")
     tin = sum(r.get("input_tokens", 0) for r in results)
     tout = sum(r.get("output_tokens", 0) for r in results)
     jin = sum(r.get("judge_input_tokens", 0) for r in results)
@@ -464,7 +516,8 @@ def main() -> None:
                     help="first N cases of each category in file order (after --category, before --limit)")
     ap.add_argument("--judge", action="store_true", help="add the LLM faithfulness judge")
     ap.add_argument("--workers", type=int, default=None,
-                    help="parallel cases (default depends on the provider: 4 for anthropic, 1 for openai_compat)")
+                    help="parallel cases (default depends on the providers: 1 if the agent or judge is openai_compat, "
+                         "else 4)")
     ap.add_argument("--min-pass", type=float, default=None,
                     help="exit non-zero if the overall pass/answer_correct rate is below this (CI gate)")
     args = ap.parse_args()
@@ -496,7 +549,7 @@ def main() -> None:
                 judge_client = client if judge_provider == provider else agent.make_client(judge_provider)
         except config.ConfigError as e:
             sys.exit(f"Error: {e}")
-        workers = default_workers(provider, args.workers)
+        workers = default_workers(provider, args.workers, judge_provider)
         results, stop_reason = run_agent_cases(cases, client, judge_client, provider=provider, model=model,
                                                judge_provider=judge_provider, judge_model=judge_model,
                                                workers=workers)
@@ -514,12 +567,14 @@ def main() -> None:
     (out_dir / f"{stem}.md").write_text(summary + "\n")
     print(summary)
     print(f"\n{len(results)} cases in {time.time() - t0:.1f}s")
-    if stop_reason == "daily_limit":
-        print(f"Stopped early: daily rate limit after {len(results)} of {len(cases)} cases")
+    if stop_reason:
+        print(f"Stopped early: {STOP_MESSAGES[stop_reason]} after {len(results)} of {len(cases)} cases")
 
     failures = [r["id"] for r in results if r.get(key) is False]
     if failures:
         print("Failed:", ", ".join(failures[:30]) + (" …" if len(failures) > 30 else ""))
+    if stop_reason == "auth_failed":
+        sys.exit("Authentication failed: check the API key for the agent and judge providers.")
     if args.min_pass is not None:
         rate = sum(bool(r.get(key)) for r in results) / len(results) if results else 0.0
         if rate < args.min_pass:

@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "evals"))
 import run_eval  # noqa: E402
 
 from shadow_budget import agent  # noqa: E402
+from shadow_budget import openai_compat as oc  # noqa: E402
 from shadow_budget.openai_compat import DailyLimitError  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -231,3 +232,110 @@ def test_agent_mode_without_key_fails_fast_and_writes_nothing():
     assert "SB_OPENAI_API_KEY is not set" in p.stderr and "Traceback" not in p.stderr
     after = set(results.iterdir()) if results.exists() else set()
     assert after == before
+
+
+# --- verification follow-ups: keep answers on judge/scoring errors, stop on auth failures ----------
+
+def test_judge_error_keeps_answer_metrics_and_tokens(calls):
+    class Broken:
+        def chat(self, payload):
+            raise oc.OpenAICompatError(400, "judge request too large")
+
+    case = next(c for c in CASES if c["category"] == "unanswerable")
+    rows, stop = run_eval.run_agent_cases([case], client=None, judge_client=Broken(), provider="anthropic",
+                                          model="claude-opus-5-5", judge_provider="openai_compat",
+                                          judge_model="jm")
+    r = rows[0]
+    assert stop is None and "error" not in r
+    assert r["answer"] == "I could not find that in the dataset." and r["answer_correct"] is True
+    assert (r["input_tokens"], r["output_tokens"]) == (100, 20) and r["numeric_faithfulness"] == 1.0
+    assert r["judge_faithful"] is None and r["judge_error"] == "OpenAICompatError: HTTP 400: judge request too large"
+    assert r["judge_model"] == "jm" and r["judge_input_tokens"] == 0
+    text = run_eval.summarize(rows, "agent", {"provider": "anthropic", "model": "claude-opus-5-5", "selected": 1,
+                                              "judge_provider": "openai_compat", "judge_model": "jm"})
+    assert "Errors: 0" in text and "Judge errors: 1, scoring errors: 0" in text
+
+
+def test_scoring_error_keeps_answer(calls, monkeypatch):
+    def boom(*a):
+        raise KeyError("gold")
+
+    monkeypatch.setattr(run_eval, "score_answer", boom)
+    rows, _ = run_eval.run_agent_cases(CASES[:1], client=None, provider="anthropic", model="claude-opus-5-5")
+    r = rows[0]
+    assert "error" not in r and r["scoring_error"] == "KeyError: 'gold'"
+    assert r["answer"] and r["input_tokens"] == 100 and r["answer_correct"] is False and r["retrieval_hit"] is None
+
+
+def anthropic_status_error(status):
+    import anthropic
+    import httpx
+
+    cls = {401: anthropic.AuthenticationError, 403: anthropic.PermissionDeniedError}[status]
+    resp = httpx.Response(status, request=httpx.Request("POST", "https://api.anthropic.test/v1/messages"))
+    return cls("auth problem", response=resp, body=None)
+
+
+@pytest.mark.parametrize("make_exc", [lambda: oc.OpenAICompatError(401, "Invalid API Key"),
+                                      lambda: oc.OpenAICompatError(403, "forbidden"),
+                                      lambda: anthropic_status_error(401),
+                                      lambda: anthropic_status_error(403)])
+def test_auth_failure_stops_run(monkeypatch, make_exc):
+    seen = []
+
+    def ask(question, **kw):
+        seen.append(question)
+        if len(seen) == 2:
+            raise make_exc()
+        return fake_result(question, **kw)
+
+    monkeypatch.setattr(agent, "ask", ask)
+    rows, stop = run_eval.run_agent_cases(CASES[:5], client=None, provider="anthropic", model="m", workers=1)
+    assert stop == "auth_failed" and len(rows) == 1 and len(seen) == 2
+    assert "error" not in rows[0]
+
+
+def test_auth_failure_from_judge_stops_run(calls):
+    class Denied:
+        def chat(self, payload):
+            raise oc.OpenAICompatError(401, "Invalid API Key")
+
+    rows, stop = run_eval.run_agent_cases(CASES[:3], client=None, judge_client=Denied(), provider="anthropic",
+                                          model="m", judge_provider="openai_compat", judge_model="jm", workers=1)
+    assert stop == "auth_failed" and rows == [] and len(calls) == 1
+
+
+def test_other_status_errors_do_not_stop():
+    assert run_eval.stop_reason_for(oc.OpenAICompatError(413, "too big")) is None
+    assert run_eval.stop_reason_for(oc.RateLimitError(429, "busy")) is None
+    assert run_eval.stop_reason_for(ValueError("x")) is None
+    assert run_eval.stop_reason_for(oc.DailyLimitError(429, "per day")) == "daily_limit"
+
+
+def test_main_auth_failure_writes_partial_results_and_exits(monkeypatch, tmp_path, capsys):
+    from shadow_budget import config
+
+    def ask(question, **kw):
+        raise oc.OpenAICompatError(401, "Invalid API Key")
+
+    cases_file = tmp_path / "cases.jsonl"
+    cases_file.write_text("".join(json.dumps(c) + "\n" for c in CASES[:2]))
+    monkeypatch.setattr(run_eval, "HERE", tmp_path)
+    monkeypatch.setattr(agent, "make_client", lambda provider: object())
+    monkeypatch.setattr(agent, "ask", ask)
+    monkeypatch.setattr(config, "AGENT_PROVIDER", "openai_compat")
+    monkeypatch.setattr(config, "AGENT_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(sys, "argv", ["run_eval.py", "agent", "--cases", str(cases_file)])
+    with pytest.raises(SystemExit) as e:
+        run_eval.main()
+    assert "Authentication failed" in str(e.value.code)
+    out = capsys.readouterr().out
+    assert "Stopped early: authentication failed after 0 of 2 cases" in out
+    assert "Cases: 0 of 2 run (stopped: authentication failed)" in out
+    assert len(list((tmp_path / "results").glob("agent-openai_compat-openai_gpt-oss-120b-*.jsonl"))) == 1
+
+
+def test_default_workers_follow_judge_provider():
+    assert run_eval.default_workers("anthropic", judge_provider="openai_compat") == 1
+    assert run_eval.default_workers("anthropic", judge_provider="anthropic") == 4
+    assert run_eval.default_workers("anthropic", 2, judge_provider="openai_compat") == 2
