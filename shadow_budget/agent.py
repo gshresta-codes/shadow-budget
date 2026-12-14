@@ -71,6 +71,19 @@ def run_tool(name: str, args: dict) -> tuple[dict, bool]:
         return {"error": f"{type(e).__name__}: {e}"}, True
 
 
+# Models that accept server-side refusal fallbacks. Others (e.g. Claude Haiku 5.5)
+# reject the parameter, so it is only sent to these.
+FALLBACK_MODELS = ("claude-fable-5-2", "claude-fable-5-1", "claude-mythos-5-2", "claude-mythos-5-1",
+                   "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5")
+
+
+def fallback_kwargs(model: str) -> dict:
+    """On a safety decline, re-run on a fallback model instead of failing (where supported)."""
+    if model in FALLBACK_MODELS:
+        return {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
+    return {}
+
+
 def ask(question: str, client: anthropic.Anthropic | None = None,
         model: str = AGENT_MODEL, effort: str = AGENT_EFFORT,
         max_steps: int = MAX_AGENT_STEPS) -> AgentResult:
@@ -87,9 +100,7 @@ def ask(question: str, client: anthropic.Anthropic | None = None,
             tools=TOOL_SCHEMAS,
             messages=messages,
             output_config={"effort": effort},
-            # On a safety decline, re-run on a fallback model instead of failing.
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
+            **fallback_kwargs(model),
         )
         result.input_tokens += resp.usage.input_tokens
         result.output_tokens += resp.usage.output_tokens

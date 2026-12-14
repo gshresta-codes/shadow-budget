@@ -59,3 +59,11 @@ def test_tool_schemas_are_valid():
                      "department_spend", "list_anomalies"}
     for t in agent.TOOL_SCHEMAS:
         assert t["description"] and t["input_schema"]["type"] == "object"
+
+
+def test_fallbacks_only_sent_to_models_that_support_them():
+    for model, expected in [("claude-opus-5-5", True), ("claude-haiku-5-5", False)]:
+        fake = FakeMessages([msg([NS(type="text", text="ok")], "end_turn")])
+        agent.ask("x", client=NS(beta=NS(messages=fake)), model=model)
+        assert ("fallbacks" in fake.calls[0]) is expected
+        assert ("betas" in fake.calls[0]) is expected
