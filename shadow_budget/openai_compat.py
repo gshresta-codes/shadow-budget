@@ -20,6 +20,9 @@ MAX_WAIT_SECONDS = 120.0
 MAX_BACKOFF_SECONDS = 60.0
 SERVER_ERROR_STATUSES = (500, 502, 503, 504)
 SERVER_ERROR_RETRIES = 2
+# Request-level failures: httpx errors, URL problems and header-encoding errors. Anything
+# else (e.g. a TypeError from a bad payload) is a programming error and propagates.
+TRANSPORT_ERRORS = (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError)
 
 
 class OpenAICompatError(Exception):
@@ -126,7 +129,7 @@ class OpenAICompatClient:
             try:
                 resp = self._http.post(self.url, json=payload,
                                        headers={"Authorization": f"Bearer {self._api_key}"})
-            except Exception as e:  # noqa: BLE001 - transport errors may quote the auth header
+            except TRANSPORT_ERRORS as e:  # these can quote the auth header, so their text is never used
                 failure = _transport_failure(e, self.url)
             if failure is not None:  # raised outside the except block so the original is not chained
                 raise OpenAICompatError(0, failure)

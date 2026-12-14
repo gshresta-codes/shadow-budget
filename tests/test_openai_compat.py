@@ -408,3 +408,12 @@ def test_step_limit():
 def test_agent_result_has_provider():
     d = agent.AgentResult(question="q", answer="a").to_dict()
     assert d["provider"] == "anthropic"
+
+
+def test_programming_errors_are_not_swallowed():
+    def bug(request):
+        raise TypeError("a real bug")
+
+    client, _, _ = make_client([bug])
+    with pytest.raises(TypeError, match="a real bug"):
+        client.chat({})

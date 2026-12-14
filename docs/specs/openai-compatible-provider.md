@@ -269,7 +269,7 @@ Acceptance:
 - `SB_PROVIDER=openai_compat python -m shadow_budget.agent "x"` with no key exits with a clear
   message that `SB_OPENAI_API_KEY` is not set, and no traceback from httpx.
 
-### Slice 2: Provider-aware eval (judge, metadata, tokens/cost, daily-limit stop, subsets)
+### Slice 2: Provider-aware eval (judge, metadata, tokens/cost, daily-limit stop, subsets) ✅
 Files: `evals/run_eval.py`, `tests/test_eval_provider.py` (new).
 Covers R14–R22.
 
