@@ -59,9 +59,13 @@ REASON_KEYWORDS = {
     "Isolation Forest": ["isolation forest", "machine learning", "ml ", "outlier", "model"],
 }
 ABSTAIN_PATTERNS = re.compile(
-    r"(could ?n[o']t find|can ?n[o']t find|unable to find|no (record|contract|vendor|data|match|results?)"
+    r"\b(could ?n[o']t find|can(?:'| ?no)t find|unable to find|no (record|contract|vendor|data|match|results?)"
     r"|not (in|found in|present in|included in) the (data|dataset|database)|does ?n[o']t (appear|exist)"
-    r"|no contracts? (dated|from|in)|has no contracts|isn't in the|is not in the|there (are|were) no)",
+    r"|no contracts? (dated|from|in)|has no contracts|isn't in the|is not in the|there (are|were) no"
+    # a name between "no" and "contracts" ("no National Defence contracts dated 2015"), and
+    # declining to give the figure ("so I can't give a figure for that year")
+    r"|no (?:[\w&.'-]+ ){1,6}contracts? (dated|from|in|for)\b"
+    r"|can(?:'| ?no)t (give|provide|report|state) (a|an|any|the) (?:\w+ )?(figure|total|amount|number|answer))",
     re.I)
 
 # A minus sign only when no letter or digit is right before it: "2017-2018" is two years.
@@ -360,8 +364,13 @@ def score_answer(case: dict, outputs: list, ans: str) -> dict:
     res: dict = {}
     ans = normalize_answer(ans)
     blob = normalize_answer(json.dumps(outputs, default=str, ensure_ascii=False))
+    tool_nums = tool_output_numbers(outputs)
+    ans_nums = [n for n in numbers_in(ans) if abs(n) >= 100]  # ignore small counts/percentages
+    res["numeric_faithfulness"] = (sum(any(close(n, t) for t in tool_nums) for n in ans_nums) / len(ans_nums)
+                                   if ans_nums else 1.0)
     if g["abstain"]:
-        res["answer_correct"] = bool(ABSTAIN_PATTERNS.search(ans))
+        # Saying "I can't find it" only counts if the answer doesn't also invent an amount.
+        res["answer_correct"] = bool(ABSTAIN_PATTERNS.search(ans)) and res["numeric_faithfulness"] == 1.0
         res["retrieval_hit"] = None
     else:
         hit_refs = all(x in blob for x in g["refs"])
@@ -378,11 +387,7 @@ def score_answer(case: dict, outputs: list, ans: str) -> dict:
         res["answer_correct"] = ok_nums and ok_ents
 
     res["citation_ok"] = all(x in ans for x in g["refs"]) if g["refs"] and case["category"] != "search" else None
-    tool_nums = tool_output_numbers(outputs)
-    ans_nums = [n for n in numbers_in(ans) if abs(n) >= 100]  # ignore small counts/percentages
-    res["numeric_faithfulness"] = (sum(any(close(n, t) for t in tool_nums) for n in ans_nums) / len(ans_nums)
-                                   if ans_nums else 1.0)
-    return res
+    return {k: res[k] for k in ("retrieval_hit", "answer_correct", "citation_ok", "numeric_faithfulness")}
 
 
 def error_row(case: dict, exc: Exception, *, provider: str, model: str, seconds: float = 0.0,

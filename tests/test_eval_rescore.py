@@ -319,3 +319,32 @@ def test_bullets_and_spaced_ranges_are_not_negative():
     assert run_eval.numbers_in("$5 - $10") == [5.0, 10.0]
     assert run_eval.numbers_in("$5 – $10") == [5.0, 10.0]
     assert run_eval.numbers_in("-$12,345") == [-12345.0]
+
+
+def test_abstain_patterns_cover_named_and_declining_answers():
+    pat = run_eval.ABSTAIN_PATTERNS
+    # real Claude Haiku 5.5 answers to unanswerable-021 / -027
+    assert pat.search("The database shows no National Defence contracts dated 2015, so I can't give a figure "
+                      "for that year.")
+    assert pat.search("The database has no RCMP contracts dated 2009, so I can't give a spend figure for that year.")
+    assert pat.search("I can’t provide a total for that year.".replace("’", "'"))
+    # answers that state a figure are not refusals
+    assert not pat.search("National Defence spent $4.2M on 31 contracts in 2019.")
+    assert not pat.search("There were 12 contracts from Boreal in 2020 worth $1.1M.")
+
+
+def test_abstaining_answer_that_invents_an_amount_is_not_correct():
+    case = {"id": "u", "category": "unanswerable", "question": "q",
+            "gold": {"abstain": True, "refs": [], "entities": [], "numbers": []}}
+    outputs = [{"department": "Department of National Defence", "year": 2015, "contracts": 0}]
+    ok = run_eval.score_answer(case, outputs, "There are no National Defence contracts dated 2015, so I can't "
+                                              "give a figure.")
+    assert ok["answer_correct"] is True
+    bad = run_eval.score_answer(case, outputs, "There are no National Defence contracts dated 2015, though "
+                                               "spending was probably about $4.2M.")
+    assert bad["answer_correct"] is False
+
+
+def test_abstain_patterns_need_a_word_boundary():
+    assert not run_eval.ABSTAIN_PATTERNS.search("Domino Logistics contracts in 2015 totalled 42 items.")
+    assert run_eval.ABSTAIN_PATTERNS.search("There are no Domino Logistics contracts in 2015.")
