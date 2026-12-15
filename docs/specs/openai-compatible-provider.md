@@ -307,6 +307,57 @@ Acceptance:
   stays Anthropic.
 - `README.md` and `evals/cases.jsonl` are unchanged.
 
+### Slice 4: Scorer robustness and `rescore` mode ✅
+Files: `evals/run_eval.py`, `tests/test_eval_rescore.py` (new), this spec.
+
+Problem: a real Groq run (`agent-openai_compat-openai_gpt-oss-120b-20261214-190914`) showed the
+deterministic scorer penalising formatting, not facts. Answers used Unicode hyphens
+(`SB‑2017‑000527` with U+2011), CJK brackets (`【ref: …】`) and narrow no-break spaces, so exact
+ref/citation checks failed. `numbers_in` also read contract reference numbers as numbers
+(`SB-2016-002471` → -2016, -2471), which dragged `numeric_faithfulness` down on correct answers.
+
+Requirements
+- R26. `normalize_answer()` is applied to the answer before every deterministic check (correctness,
+  citations, refs, numbers), and to the tool-output blob where refs and entities are compared:
+  NFKC, Unicode hyphens and minus (U+2010–U+2015, U+2212, small/fullwidth hyphen-minus) → `-`,
+  fullwidth/CJK brackets (`【】［］〔〕〖〗`) → `[]`, NBSP/thin/narrow and other Unicode spaces → ` `,
+  zero-width characters removed, curly quotes → straight quotes. The same scorer runs for every provider.
+- R27. `numbers_in` ignores contract reference numbers (`[ref: …]` spans and `SB-YYYY-NNNNNN`) and ISO
+  or written dates, and treats `-` as a minus sign only when it is not preceded by a letter or digit
+  (so `2017-2018` is two years, not -2018). Year skipping and the `abs(n) >= 100` faithfulness rule
+  stay. Amounts such as `$142.8 k` and `$4.32 K` parse as thousands.
+- R28. No genuine check is loosened: a wrong ref, a wrong amount and a missing citation still fail.
+- R29. `python evals/run_eval.py rescore <results.jsonl> [--db …] [--cases …]` re-scores saved answers
+  with no LLM call. It re-runs each row's recorded tool calls (`name({json args})`) against the local
+  DuckDB to rebuild the outputs, recomputes `retrieval_hit`, `answer_correct`, `citation_ok` and
+  `numeric_faithfulness`, and keeps every other field (provider, model, tokens, judge results, error
+  rows) unchanged. It writes `<stem>-rescored.jsonl` and `.md` next to the input, with the same
+  summary header (taken from the original `.md` when present) and table.
+- R30. Tools mode is unchanged (200/200) and existing tests keep passing.
+- R31. `numeric_faithfulness` also accepts numbers that appear inside string values of the tool
+  outputs (e.g. the `$100k` in the flag name "Single bid over $100k"), parsed with the same
+  `numbers_in` and normalization, so reference numbers and dates in strings are still skipped.
+  The tools-mode check (`numbers_in_json`) is unchanged.
+- R32. It stays strict: a number that appears nowhere in the tool outputs (neither as a JSON number
+  nor inside a string) is still unsupported, and numbers the model derived itself (e.g. "101 %")
+  are not accepted. The real search-002 "$83.1 M" error is still flagged.
+- Note: ref and citation checks stay plain substring matches. Reference numbers are fixed-width
+  (`SB-YYYY-NNNNNN`), so one ref cannot be a prefix of another.
+
+Acceptance:
+- The general gates pass.
+- Tests in `tests/test_eval_rescore.py` use real answer strings from the Groq run for each fix
+  (Unicode hyphens in citations and refs, CJK brackets, reference numbers not counted as numbers,
+  `k`/`K` amounts with Unicode spaces, dates ignored) and for each negative case (wrong ref, wrong
+  amount, missing citation).
+- A rescore test runs on a small results file with no network and checks the `-rescored` output and
+  that non-metric fields are unchanged.
+- `python evals/run_eval.py rescore evals/results/agent-openai_compat-openai_gpt-oss-120b-20261214-190914.jsonl`
+  writes the `-rescored` files; anomaly_explain-003, search-002 and search-003 score as correct.
+- Tests cover R31 (a flag threshold such as `$100k` quoted from a flag name counts as supported) and
+  R32 (a number absent from every tool output, a derived percentage, and the search-002 `$83.1 M`
+  error stay unsupported).
+
 ## Deployment notes
 
 - Environments: local dev only. Nothing is deployed by this work, and deploy-worker has nothing to push.

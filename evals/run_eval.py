@@ -23,6 +23,12 @@
                             (a number in the answer that no tool returned is a likely hallucination)
       judge_faithful        (--judge) an LLM judge finds no claim unsupported by the tool outputs
 
+  Rescore (no API key, free): re-score a saved agent run with the current scorer
+      python evals/run_eval.py rescore evals/results/agent-<...>.jsonl
+    Re-runs the recorded tool calls against the local database, recomputes the
+    deterministic metrics and keeps the judge results. Writes <name>-rescored.jsonl/.md.
+    Tools are replayed against the database as it is now, so rescore before rebuilding it.
+
 Writes evals/results/tools-<timestamp>.jsonl, or
 evals/results/agent-<provider>-<model>-<timestamp>.jsonl, and a markdown summary.
 """
@@ -34,6 +40,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -57,22 +64,58 @@ ABSTAIN_PATTERNS = re.compile(
     r"|no contracts? (dated|from|in)|has no contracts|isn't in the|is not in the|there (are|were) no)",
     re.I)
 
-NUM_RE = re.compile(r"\$?\s?(-?\d[\d,]*\.?\d*)\s*(billion|million|thousand|bn|[kmb])?\b", re.I)
+# A minus sign only when no letter or digit is right before it: "2017-2018" is two years.
+# "-$12,345" is negative too: a minus directly against the "$" (same no-letter/digit rule).
+# With a space ("- $5", "$5 - $10") it is a bullet or a range, not a sign.
+NUM_RE = re.compile(r"(?:(?<![^\W_])(-)(?=\$))?\$?\s?((?:(?<![^\W_])-)?\d[\d,]*\.?\d*)"
+                    r"\s*(billion|million|thousand|bn|[kmb])?\b", re.I)
 SCALE = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6, "b": 1e9, "bn": 1e9, "billion": 1e9}
+
+# Formatting that models vary on and that says nothing about the facts. Applied (after NFKC)
+# to answers and tool outputs before any deterministic check, for every provider.
+_ANSWER_CHARS = str.maketrans({
+    **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d", "-"),
+    **dict.fromkeys("\u3010\u3014\u3016\uff3b", "["),
+    **dict.fromkeys("\u3011\u3015\u3017\uff3d", "]"),
+    **dict.fromkeys("\u00a0\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+                    "\u202f\u205f\u3000", " "),
+    **dict.fromkeys("\u200b\u200c\u200d\u2060\ufeff", ""),
+    **dict.fromkeys("\u2018\u2019\u201b\u2032", "'"),
+    **dict.fromkeys("\u201c\u201d\u201f\u2033", '"'),
+})
+
+
+def normalize_answer(text: str) -> str:
+    """NFKC plus ASCII hyphens, brackets, spaces and quotes, so checks compare facts, not typography."""
+    return unicodedata.normalize("NFKC", text or "").translate(_ANSWER_CHARS)
+
+
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+# Spans whose digits are identifiers or dates, not amounts.
+NOT_AMOUNTS_RE = re.compile(
+    r"\[ref:[^\]]*\]"                                     # [ref: SB-2016-002471]
+    r"|\b[A-Z]{1,4}-\d{4}-\d{3,}\b"                         # SB-2016-002471
+    r"|\b\d{4}-\d{1,2}-\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?\b"  # 2024-07-30
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH}\s+\d{{4}}\b"     # 30 Jul 2024
+    rf"|\b{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}\b",  # July 30, 2024
+    re.I)
 
 
 def numbers_in(text: str) -> list[float]:
     out = []
+    text = NOT_AMOUNTS_RE.sub(" ", normalize_answer(text))
     for m in NUM_RE.finditer(text):
-        raw = m.group(1).replace(",", "")
+        raw = m.group(2).replace(",", "")
         if raw in ("", "-", ".") or re.fullmatch(r"(19|20)\d\d", raw):
             continue  # skip years
         try:
             v = float(raw)
         except ValueError:
             continue
-        if m.group(2):
-            v *= SCALE[m.group(2).lower()]
+        if m.group(3):
+            v *= SCALE[m.group(3).lower()]
+        if m.group(1):
+            v = -abs(v)
         out.append(v)
     return out
 
@@ -93,6 +136,28 @@ def numbers_in_json(obj) -> list[float]:
         found.append(float(obj))
     return found
 
+
+
+def numbers_in_strings(obj) -> list[float]:
+    """Numbers written inside string values (e.g. "Single bid over $100k"), parsed like answers are."""
+    if isinstance(obj, str):
+        return numbers_in(obj)
+    if isinstance(obj, dict):
+        # Skip echoed inputs ("query", "vendor_query", ...): a number the model put in its own
+        # query must not count as support for the same number in its answer.
+        return [n for k, v in obj.items() if not (k == "query" or str(k).endswith("_query"))
+                for n in numbers_in_strings(v)]
+    if isinstance(obj, list):
+        return [n for v in obj for n in numbers_in_strings(v)]
+    return []
+
+
+def tool_output_numbers(outputs) -> list[float]:
+    """Every number a tool returned: JSON numbers plus numbers inside string values.
+
+    Reference numbers and dates in strings are skipped by numbers_in, so they cannot
+    make an answer's number look supported."""
+    return numbers_in_json(outputs) + numbers_in_strings(outputs)
 
 
 def mentions(text: str, entity: str) -> bool:
@@ -293,7 +358,8 @@ def score_answer(case: dict, outputs: list, ans: str) -> dict:
     """The deterministic metrics for one answer."""
     g = case["gold"]
     res: dict = {}
-    blob = json.dumps(outputs, default=str)
+    ans = normalize_answer(ans)
+    blob = normalize_answer(json.dumps(outputs, default=str, ensure_ascii=False))
     if g["abstain"]:
         res["answer_correct"] = bool(ABSTAIN_PATTERNS.search(ans))
         res["retrieval_hit"] = None
@@ -312,7 +378,7 @@ def score_answer(case: dict, outputs: list, ans: str) -> dict:
         res["answer_correct"] = ok_nums and ok_ents
 
     res["citation_ok"] = all(x in ans for x in g["refs"]) if g["refs"] and case["category"] != "search" else None
-    tool_nums = numbers_in_json(outputs)
+    tool_nums = tool_output_numbers(outputs)
     ans_nums = [n for n in numbers_in(ans) if abs(n) >= 100]  # ignore small counts/percentages
     res["numeric_faithfulness"] = (sum(any(close(n, t) for t in tool_nums) for n in ans_nums) / len(ans_nums)
                                    if ans_nums else 1.0)
@@ -480,6 +546,123 @@ def summary_header(results: list[dict], meta: dict) -> list[str]:
     return lines
 
 
+# ---------------------------------------------------------------- rescore (no LLM calls)
+
+TOOL_CALL_RE = re.compile(r"^\s*(\w+)\((.*)\)\s*$", re.S)
+METRICS = ("retrieval_hit", "answer_correct", "citation_ok", "numeric_faithfulness")
+
+
+def parse_tool_call(text: str) -> tuple[str, dict]:
+    """'get_contract({"reference_number": "X"})' -> ("get_contract", {"reference_number": "X"})."""
+    m = TOOL_CALL_RE.match(text)
+    if not m:
+        raise ValueError(f"not a tool call: {text[:80]!r}")
+    args = json.loads(m.group(2) or "{}")
+    if not isinstance(args, dict):
+        raise ValueError(f"arguments are not an object: {text[:80]!r}")
+    return m.group(1), args
+
+
+def replay_tools(calls: list[str]) -> list:
+    """Re-run recorded tool calls against the local database to rebuild their outputs."""
+    from shadow_budget import agent
+
+    outputs = []
+    for text in calls:
+        try:
+            name, args = parse_tool_call(text)
+        except ValueError as e:
+            outputs.append({"error": f"Unparseable tool call: {e}"})
+            continue
+        if "_raw_arguments" in args:  # the model sent invalid JSON; the tool never ran
+            outputs.append({"error": "Arguments were not valid JSON"})
+            continue
+        outputs.append(agent.run_tool(name, args)[0])
+    return outputs
+
+
+def rescore_rows(rows: list[dict], cases_by_id: dict[str, dict]) -> list[dict]:
+    """Recompute the deterministic metrics of saved agent rows. Every other field is kept as is."""
+    out = []
+    for row in rows:
+        new = dict(row)
+        case = cases_by_id.get(row.get("id"))
+        if row.get("error") or case is None:  # agent failures (and unknown ids) are left unchanged
+            out.append(new)
+            continue
+        new.pop("scoring_error", None)
+        try:
+            new.update(score_answer(case, replay_tools(row.get("tools") or []), row.get("answer") or ""))
+        except Exception as e:  # noqa: BLE001 - report and keep going
+            new.update({"answer_correct": False, "retrieval_hit": None, "citation_ok": None,
+                        "numeric_faithfulness": None, "scoring_error": f"{type(e).__name__}: {e}"})
+        out.append(new)
+    return out
+
+
+def read_summary_meta(md_path: Path, rows: list[dict]) -> dict:
+    """The run metadata for the summary header: from the original .md header, else from the rows."""
+    first = rows[0] if rows else {}
+    judged = next((r for r in rows if r.get("judge_model")), {})
+    meta = {"provider": first.get("provider", "anthropic"), "model": first.get("model", ""),
+            "judge_model": judged.get("judge_model"), "selected": len(rows), "stop_reason": None}
+    if meta["judge_model"]:
+        meta["judge_provider"] = "anthropic" if str(meta["judge_model"]).startswith("claude") else "openai_compat"
+    if not md_path.exists():
+        return meta
+    stops = {v: k for k, v in STOP_MESSAGES.items()}
+    for line in md_path.read_text().splitlines():
+        if line.startswith("|"):
+            break
+        key, sep, value = line.partition(": ")
+        if not sep:
+            continue
+        if key == "Provider":
+            meta["provider"] = value
+        elif key == "Base URL":
+            meta["base_url"] = value
+        elif key == "Reasoning effort":
+            meta["reasoning_effort"] = value
+        elif key == "Model":
+            meta["model"] = value
+        elif key == "Judge":
+            meta["judge_provider"], _, meta["judge_model"] = value.partition(" / ")
+        elif key == "Cases":
+            m = re.match(r"(\d+) of (\d+) run(?: \(stopped: (.+)\))?", value)
+            if m:
+                meta["selected"] = int(m.group(2))
+                meta["stop_reason"] = stops.get(m.group(3) or "")
+    return meta
+
+
+def rescore_file(path: Path, cases: list[dict]) -> tuple[Path, list[dict], list[dict], str]:
+    """Rescore a results .jsonl; writes <stem>-rescored.jsonl and .md next to it.
+
+    Returns (the new .jsonl path, old rows, new rows, summary)."""
+    old = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    new = rescore_rows(old, {c["id"]: c for c in cases})
+    meta = read_summary_meta(path.with_suffix(".md"), new)
+    summary = (f"Rescored from {path.name} (deterministic metrics recomputed locally; no LLM calls; "
+               f"judge results kept)\n" + summarize(new, "agent", meta))
+    stem = path.stem + "-rescored"  # model slugs may contain dots, so no with_suffix() here
+    out = path.with_name(stem + ".jsonl")
+    out.write_text("".join(json.dumps(r, default=str) + "\n" for r in new))
+    path.with_name(stem + ".md").write_text(summary + "\n")
+    return out, old, new, summary
+
+
+def metric_changes(old: list[dict], new: list[dict]) -> list[str]:
+    def fmt(v):
+        return f"{v:.2f}" if isinstance(v, float) else str(v)
+
+    lines = []
+    for a, b in zip(old, new, strict=True):
+        diffs = [f"{k} {fmt(a.get(k))} -> {fmt(b.get(k))}" for k in METRICS if a.get(k) != b.get(k)]
+        if diffs:
+            lines.append(f"  {a['id']}: " + ", ".join(diffs))
+    return lines
+
+
 def summarize(results: list[dict], mode: str, meta: dict | None = None) -> str:
     by = defaultdict(list)
     for r in results:
@@ -507,7 +690,8 @@ def summarize(results: list[dict], mode: str, meta: dict | None = None) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["tools", "agent"])
+    ap.add_argument("mode", choices=["tools", "agent", "rescore"])
+    ap.add_argument("results", nargs="?", help="rescore: an agent results .jsonl to re-score without LLM calls")
     ap.add_argument("--cases", default=str(HERE / "cases.jsonl"))
     ap.add_argument("--db", default=None, help="DuckDB file (default: SB_DB_PATH or data/)")
     ap.add_argument("--limit", type=int, default=None, help="run at most N cases (applied last)")
@@ -522,9 +706,20 @@ def main() -> None:
                     help="exit non-zero if the overall pass/answer_correct rate is below this (CI gate)")
     args = ap.parse_args()
 
+    if args.mode == "rescore" and not args.results:
+        ap.error("rescore needs a results file: python evals/run_eval.py rescore <results.jsonl>")
     if args.db:
         tools.use_database(args.db)
     all_cases = [json.loads(line) for line in Path(args.cases).read_text().splitlines() if line.strip()]
+    if args.mode == "rescore":
+        out, old, new, summary = rescore_file(Path(args.results), all_cases)
+        print(summary)
+        changes = metric_changes(old, new)
+        print(f"\nRescored {len(new)} rows; {len(changes)} changed" + (":" if changes else "."))
+        for line in changes:
+            print(line)
+        print(f"Wrote {out} and {out.with_name(out.stem + '.md')}")
+        return
     cases = select_cases(all_cases, args.category, args.per_category, args.limit)
 
     t0 = time.time()
