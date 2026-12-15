@@ -18,7 +18,7 @@ python evals/run_eval.py tools              # 200 cases, no API key needed
 ```
 
 ## Agent evaluation: Claude vs an open-weight model
-The agent was evaluated with **Claude (Haiku 5.5)** and with the open-weight
+The agent was evaluated with **Claude (Haiku 5.5 and Opus 5.5)** and with the open-weight
 **gpt-oss-120b** (via Groq's free tier) to compare results. Both use the same
 questions, system prompt, six tools, step limit and scoring. The eval runs against the
 synthetic 3,000-contract sample database in `sample_data/`, so anyone can reproduce it
@@ -40,10 +40,16 @@ without the full dataset. Scoring is deterministic: no LLM judge was used.
 
 | Model | Correct | Cited | Number faithfulness | Median latency | Cost |
 |---|---|---|---|---|---|
+| Claude Opus 5.5 | 100% | 100% | 95.2% | 5.5 s | $0.78 |
 | Claude Haiku 5.5 | 100% | 100% | 95.1% | 2.6 s | $0.02 |
 | gpt-oss-120b (Groq free tier) | 100% | 100% | 95.5% | 13.6 s* | $0 |
 
 \* Includes waits for the free tier's rate limits.
+
+All three models answered every question correctly. The difference is in speed and cost:
+Haiku matched Opus at about 1/40th of the cost and twice the speed. Opus wrote the most
+detailed answers (averages, durations, per-department breakdowns), and those worked-out
+figures are what keep its number faithfulness below 100%.
 
 How to read the metrics:
 - **Correct:** the answer has the right amount, vendor or flag reason. For search, it found
